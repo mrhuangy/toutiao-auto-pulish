@@ -1,0 +1,45 @@
+{
+    "collectors": {
+        "weibo": {
+            "enabled": true,
+            "url": "https://weibo.com/ajax/side/hotSearch"
+        },
+        "baidu": {
+            "enabled": true,
+            "url": "https://top.baidu.com/board?tab=realtime"
+        },
+        "zhihu": {
+            "enabled": true,
+            "url": "https://www.zhihu.com/api/v3/feed/topstory/hot-lists/total"
+        }
+    },
+    "generator": {
+        "style": "news_commentary",
+        "min_words": 800,
+        "max_words": 1200,
+        "language": "zh-CN"
+    },
+    "publisher": {
+        "platform_url": "https://mp.toutiao.com",
+        "headless": false,
+        "session_file": "data/toutiao_session.json",
+        "max_retries": 3,
+        "publish_confirm": true
+    },
+    "schedule": {
+        "interval_hours": 4,
+        "auto_publish": false
+    },
+    "output": {
+        "dir": "outputs",
+        "keep_history": 100
+    },
+    "image_generator": {
+        "backend": "stockphoto",
+        "pexels_api_key": "",
+        "stockphoto_fallback": false,
+        "api_key": "",
+        "cover_count": 1,
+        "inline_count": 2
+    }
+}

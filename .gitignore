@@ -1,0 +1,20 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+
+# Runtime output and generated media
+outputs/
+generated-images/
+data/pipeline_state.json
+data/topic_history.json
+data/strategy_tracker.json
+data/session/
+test_image.png
+
+# Local patch and migration scripts
+_patch*.py
+_run_save.py
+_save*.py
+_update*.py
