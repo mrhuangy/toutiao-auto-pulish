@@ -1,56 +1,46 @@
-﻿"""
-测试发布修改后的文章
-"""
-import asyncio
+"""Manually publish one article while emitting useful diagnostics."""
+import argparse
 import json
 import logging
-import os
 from pathlib import Path
 
-from publisher import ToutiaoPublisher
+from publisher import publish_article_sync
 
-logging.basicConfig(level=logging.INFO,
-                   format='%(asctime)s [%(levelname)s] %(message)s')
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+)
 logger = logging.getLogger(__name__)
 
-PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
-OUTPUT_DIR = r"E:\openclaw_file\toutiao-auto-report"
 
-async def test_publish():
-    # 加载最新文章重新测试
-    article_file = os.path.join(OUTPUT_DIR, "20260808_222208_当AI开始反过来问你问题一场颠覆认知的人机交互革命正在到来.json")
+def inspect_article(article_file: Path) -> None:
+    with article_file.open("r", encoding="utf-8") as f:
+        article = json.load(f)
+    images = article.get("images", {})
+    logger.info("标题: %s", article.get("title", ""))
+    logger.info("内容字数: %s", article.get("word_count", len(article.get("content", ""))))
+    logger.info("封面图配置: %s", images.get("cover", ""))
+    for index, path in enumerate(images.get("inline", []), 1):
+        logger.info("内文图%s配置: %s", index, path)
 
-    with open(article_file, "r", encoding="utf-8") as f:
-        article_data = json.load(f)
 
-    # 修正图片路径为绝对路径
-    article_dir = os.path.dirname(os.path.abspath(article_file))
-    images = article_data.get("images", {})
-    if images:
-        cover = images.get("cover", "")
-        if cover and not os.path.isabs(cover):
-            images["cover"] = os.path.join(article_dir, cover)
-        inline = images.get("inline", [])
-        if inline:
-            images["inline"] = [
-                os.path.join(article_dir, p) if not os.path.isabs(p) else p
-                for p in inline
-            ]
+def main() -> int:
+    parser = argparse.ArgumentParser(description="测试发布指定文章")
+    parser.add_argument("article", help="文章 JSON 文件路径")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--headless", dest="headless", action="store_true", default=None)
+    mode.add_argument("--headed", dest="headless", action="store_false")
+    args = parser.parse_args()
 
-    # 验证文件存在
-    logger.info(f"标题: {article_data['title']}")
-    logger.info(f"内容字数: {article_data.get('word_count', 0)}")
-    logger.info(f"封面图: {images.get('cover')} -> 存在: {os.path.exists(images.get('cover', ''))}")
-    for i, p in enumerate(images.get('inline', [])):
-        logger.info(f"内文图{i+1}: {p} -> 存在: {os.path.exists(p)}")
+    article_file = Path(args.article).expanduser().resolve()
+    if not article_file.is_file():
+        parser.error(f"文章文件不存在: {article_file}")
+    inspect_article(article_file)
+    success = publish_article_sync(str(article_file), headless=args.headless)
+    logger.info("发布结果: %s", "成功" if success else "失败")
+    return 0 if success else 1
 
-    publisher = ToutiaoPublisher(headless=False)
-    try:
-        await publisher.start()
-        result = await publisher.publish_article(article_data)
-        logger.info(f"发布结果: {'成功' if result else '失败'}")
-    finally:
-        await publisher.close()
 
 if __name__ == "__main__":
-    asyncio.run(test_publish())
+    raise SystemExit(main())

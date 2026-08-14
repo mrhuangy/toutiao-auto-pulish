@@ -6,6 +6,8 @@ import asyncio
 import json
 import logging
 import os
+import re
+import sys
 import time
 from datetime import datetime
 from pathlib import Path
@@ -15,6 +17,45 @@ from playwright.async_api import async_playwright, Browser, BrowserContext, Page
 
 logger = logging.getLogger(__name__)
 
+PROJECT_DIR = Path(__file__).resolve().parent
+
+
+def _env_flag(name: str) -> Optional[bool]:
+    """Read a boolean environment variable, returning None when unset."""
+    value = os.environ.get(name)
+    if value is None:
+        return None
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _default_headless() -> bool:
+    """Use headless Chromium automatically on Linux servers without a display."""
+    configured = _env_flag("TOUTIAO_HEADLESS")
+    if configured is not None:
+        return configured
+    return sys.platform.startswith("linux") and not (
+        os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+    )
+
+
+def _resolve_media_path(path_value: str, article_dir: Path) -> Path:
+    """Resolve an article media path without depending on the process cwd."""
+    raw = os.path.expandvars(os.path.expanduser(str(path_value).strip()))
+    if not raw:
+        return Path()
+
+    # A Windows absolute path cannot point to a local file on Linux. Keeping it
+    # as-is produces a clearer warning than treating it as a relative path.
+    if sys.platform.startswith("linux") and re.match(r"^[A-Za-z]:[\\/]", raw):
+        return Path(raw)
+
+    path = Path(raw)
+    candidates = [path] if path.is_absolute() else [article_dir / path, PROJECT_DIR / path]
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate.resolve()
+    return candidates[0].resolve()
+
 
 class ToutiaoPublisher:
     """头条自动发布器"""
@@ -23,9 +64,13 @@ class ToutiaoPublisher:
     DASHBOARD_URL = "https://mp.toutiao.com"
     PUBLISH_URL = "https://mp.toutiao.com/profile_v4/graphic/publish"
 
-    def __init__(self, headless: bool = False, session_dir: str = "data/session", output_dir: str = None):
-        self.headless = headless
-        self.session_dir = Path(session_dir)
+    def __init__(self, headless: Optional[bool] = None,
+                 session_dir: str = "data/session", output_dir: str = None):
+        self.headless = _default_headless() if headless is None else headless
+        session_path = Path(session_dir).expanduser()
+        self.session_dir = (
+            session_path if session_path.is_absolute() else PROJECT_DIR / session_path
+        ).resolve()
         self.session_dir.mkdir(parents=True, exist_ok=True)
         self.session_file = self.session_dir / "toutiao_state.json"
 
@@ -38,7 +83,10 @@ class ToutiaoPublisher:
                 datetime.now().strftime("%Y%m%d_%H"),
                 "scans",
             )
-        self.output_dir = Path(output_dir)
+        output_path = Path(output_dir).expanduser()
+        self.output_dir = (
+            output_path if output_path.is_absolute() else PROJECT_DIR / output_path
+        ).resolve()
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
         self._playwright = None
@@ -48,41 +96,61 @@ class ToutiaoPublisher:
 
     async def start(self):
         """启动浏览器"""
-        self._playwright = await async_playwright().start()
+        if self._playwright:
+            return
+        launch_options = {"headless": self.headless, "args": []}
+        if sys.platform.startswith("linux"):
+            launch_options["args"].append("--disable-dev-shm-usage")
+            if hasattr(os, "geteuid") and os.geteuid() == 0:
+                launch_options["args"].append("--no-sandbox")
 
-        user_data_dir = self.session_dir / "browser_data"
-        user_data_dir.mkdir(parents=True, exist_ok=True)
+        executable_path = os.environ.get("TOUTIAO_BROWSER_PATH", "").strip()
+        browser_channel = os.environ.get("TOUTIAO_BROWSER_CHANNEL", "").strip()
+        if executable_path:
+            if not Path(executable_path).is_file():
+                raise FileNotFoundError(f"TOUTIAO_BROWSER_PATH 不存在: {executable_path}")
+            launch_options["executable_path"] = executable_path
+        elif browser_channel:
+            launch_options["channel"] = browser_channel
 
-        if self.session_file.exists():
-            logger.info("检测到已保存的登录状态，尝试恢复...")
-            try:
-                self._context = await self._playwright.chromium.launch_persistent_context(
-                    str(user_data_dir),
-                    headless=self.headless,
-                    viewport={"width": 1280, "height": 800},
-                    locale="zh-CN",
-                )
-                self._page = self._context.pages[0] if self._context.pages else await self._context.new_page()
-                logger.info("浏览器已启动（使用持久化会话）")
-                return
-            except Exception as e:
-                logger.warning(f"恢复会话失败: {e}")
+        try:
+            self._playwright = await async_playwright().start()
+            self._browser = await self._playwright.chromium.launch(**launch_options)
+            context_options = {
+                "viewport": {"width": 1280, "height": 800},
+                "locale": "zh-CN",
+            }
+            if self.session_file.is_file() and self.session_file.stat().st_size > 0:
+                try:
+                    with self.session_file.open("r", encoding="utf-8") as f:
+                        state = json.load(f)
+                    if isinstance(state, dict) and "cookies" in state:
+                        context_options["storage_state"] = str(self.session_file)
+                        logger.info("检测到已保存的登录状态，尝试恢复...")
+                except (OSError, json.JSONDecodeError) as exc:
+                    logger.warning(f"忽略无效的会话文件 {self.session_file}: {exc}")
 
-        self._context = await self._playwright.chromium.launch_persistent_context(
-            str(user_data_dir),
-            headless=self.headless,
-            viewport={"width": 1280, "height": 800},
-            locale="zh-CN",
-        )
-        self._page = self._context.pages[0] if self._context.pages else await self._context.new_page()
-        logger.info("浏览器已启动")
+            self._context = await self._browser.new_context(**context_options)
+            self._page = await self._context.new_page()
+            logger.info("浏览器已启动（headless=%s, platform=%s）", self.headless, sys.platform)
+        except Exception:
+            await self.close()
+            raise
 
     async def close(self):
         """关闭浏览器"""
-        if self._context:
-            await self._context.close()
-        if self._playwright:
-            await self._playwright.stop()
+        try:
+            if self._context:
+                await self._context.close()
+            if self._browser:
+                await self._browser.close()
+        finally:
+            if self._playwright:
+                await self._playwright.stop()
+            self._page = None
+            self._context = None
+            self._browser = None
+            self._playwright = None
         logger.info("浏览器已关闭")
 
     async def login(self) -> bool:
@@ -99,7 +167,7 @@ class ToutiaoPublisher:
 
         if await self._check_logged_in():
             logger.info("已处于登录状态")
-            self._save_session()
+            await self._save_session()
             return True
 
         logger.info("========================================")
@@ -107,10 +175,15 @@ class ToutiaoPublisher:
         logger.info("登录完成后，脚本将自动继续...")
         logger.info("========================================")
 
+        if self.headless:
+            login_image = self.output_dir / "login_qr.png"
+            await self._page.screenshot(path=str(login_image), full_page=True)
+            logger.info("无头模式登录页截图已保存: %s", login_image)
+
         try:
             await self._wait_for_login(timeout=300)
             logger.info("登录成功！")
-            self._save_session()
+            await self._save_session()
             return True
         except TimeoutError:
             logger.error("登录超时（5分钟），请重试")
@@ -213,6 +286,7 @@ class ToutiaoPublisher:
                 await self._page.screenshot(path=str(self.output_dir / "error_final_publish.png"))
                 return False
 
+            await self._save_session()
             logger.info("文章发布成功！")
             return True
 
@@ -252,7 +326,7 @@ class ToutiaoPublisher:
             return False
         except Exception as e:
             logger.warning(f"检查登录状态异常: {e}")
-            return True  # 宁可认为已登录，避免阻塞
+            return False
 
     async def _wait_for_login(self, timeout: int = 300):
         """等待用户完成登录"""
@@ -394,23 +468,23 @@ class ToutiaoPublisher:
 
             for i, para in enumerate(paragraphs):
                 # 插入段落，并紧跟把光标移到编辑器末尾
-                escaped = para.replace('\\', '\\\\').replace("'", "\\'").replace('`', '\\`')
-                await self._page.evaluate(f"""
-                    const editor = document.querySelector('{editor_selector}');
-                    if (editor) {{
+                await self._page.evaluate("""
+                    ([editorSelector, paragraph, paragraphIndex]) => {
+                    const editor = document.querySelector(editorSelector);
+                    if (editor) {
                         const p = document.createElement('p');
-                        p.textContent = '{escaped}';
-                        p.setAttribute('data-para-idx', '{i}');
+                        p.textContent = paragraph;
+                        p.setAttribute('data-para-idx', String(paragraphIndex));
                         editor.appendChild(p);
-                        // ★ 关键：把光标移到编辑器末尾
                         const range = document.createRange();
                         range.selectNodeContents(editor);
                         range.collapse(false);
                         const sel = window.getSelection();
                         sel.removeAllRanges();
                         sel.addRange(range);
-                    }}
-                """)
+                    }
+                    }
+                """, [editor_selector, para, i])
                 await asyncio.sleep(0.1)
 
                 # 当前段落后是否需要插入图片
@@ -482,19 +556,20 @@ class ToutiaoPublisher:
         # Playwright 的 clipboard API 需要特殊处理
         try:
             # 先尝试 evaluate 直接插入 HTML/文本
-            escaped = text.replace('\\', '\\\\').replace("'", "\\'").replace('\n', '<br>')
-            await self._page.evaluate(f"""
+            await self._page.evaluate("""
+                value => {
                 const editor = document.querySelector('[contenteditable="true"]');
-                if (editor) {{
+                if (editor) {
                     const sel = window.getSelection();
                     const range = document.createRange();
                     range.selectNodeContents(editor);
                     range.collapse(false);
                     sel.removeAllRanges();
                     sel.addRange(range);
-                    document.execCommand('insertText', false, '{escaped}');
-                }}
-            """)
+                    document.execCommand('insertText', false, value);
+                }
+                }
+            """, text)
             await asyncio.sleep(0.3)
             return
         except Exception as e:
@@ -976,6 +1051,25 @@ class ToutiaoPublisher:
                 continue
         return False
 
+    async def _confirm_publish_result(self) -> bool:
+        """Confirm that the final click produced a success state or navigation."""
+        if await self._check_publish_success():
+            return True
+
+        error_message = await self._check_publish_errors()
+        if error_message:
+            logger.error("发布被阻止: %s", error_message)
+            return False
+
+        current_url = self._page.url.lower()
+        if "login" not in current_url and "auth" not in current_url \
+                and "/graphic/publish" not in current_url:
+            logger.info("发布后页面已跳转: %s", self._page.url)
+            return True
+
+        logger.error("点击发布后未检测到成功状态")
+        return False
+
     async def _click_preview_and_publish(self) -> bool:
         """点击编辑页的'预览并发布'按钮"""
         try:
@@ -1135,7 +1229,7 @@ class ToutiaoPublisher:
             if clicked:
                 logger.info(f"JS已点击按钮: {clicked}")
                 await asyncio.sleep(3)
-                return True
+                return await self._confirm_publish_result()
             else:
                 # 兜底：尝试 Playwright 选择器
                 logger.warning("JS未找到按钮，尝试 Playwright 选择器...")
@@ -1156,7 +1250,7 @@ class ToutiaoPublisher:
                                     await btn.click()
                                     logger.info(f"Playwright 已点击: {text.strip()}")
                                     await asyncio.sleep(3)
-                                    return True
+                                    return await self._confirm_publish_result()
                     except:
                         continue
                 logger.error("未找到确认发布按钮，发布可能未完成")
@@ -1171,14 +1265,20 @@ class ToutiaoPublisher:
             logger.error(f"点击最终发布异常: {e}")
             return False
 
-    def _save_session(self):
-        """标记会话已保存"""
-        self.session_file.touch()
-        logger.info(f"会话状态已保存到 {self.session_dir}")
+    async def _save_session(self):
+        """保存可跨进程恢复的 cookie 和 localStorage 状态。"""
+        if not self._context:
+            raise RuntimeError("浏览器尚未启动，无法保存会话")
+        await self._context.storage_state(path=str(self.session_file))
+        try:
+            os.chmod(self.session_file, 0o600)
+        except OSError:
+            pass
+        logger.info(f"会话状态已保存到 {self.session_file}")
 
 
 # 便捷的同步包装器（供 CLI 调用）
-def publish_article_sync(article_path: str, headless: bool = False) -> bool:
+def publish_article_sync(article_path: str, headless: Optional[bool] = None) -> bool:
     """
     同步方式发布文章
 
@@ -1187,41 +1287,40 @@ def publish_article_sync(article_path: str, headless: bool = False) -> bool:
         headless: 是否使用无头模式
     """
     # 加载文章数据
-    with open(article_path, "r", encoding="utf-8") as f:
+    article_file = Path(article_path).expanduser().resolve()
+    if not article_file.is_file():
+        raise FileNotFoundError(f"文章文件不存在: {article_file}")
+    with article_file.open("r", encoding="utf-8") as f:
         article_data = json.load(f)
 
     # 修正图片路径
     # JSON 保存在 OUTPUT_DIR 下，图片路径如 outputs/images/xxx 是相对于 OUTPUT_DIR 的
-    article_dir = os.path.dirname(os.path.abspath(article_path))
+    article_dir = article_file.parent
     images = article_data.get("images", {})
     if images:
         cover = images.get("cover", "")
-        if cover and not os.path.isabs(cover):
-            # 优先用 article_dir（OUTPUT_DIR）作为基准
-            resolved = os.path.join(article_dir, cover)
-            if not os.path.exists(resolved):
-                # 兜底：尝试项目根目录
-                project_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-                resolved = os.path.join(project_dir, cover)
-            images["cover"] = resolved
+        if cover:
+            resolved = _resolve_media_path(cover, article_dir)
+            if not resolved.is_file():
+                logger.warning("封面图片不存在，将跳过: %s", resolved)
+                images["cover"] = ""
+            else:
+                images["cover"] = str(resolved)
         inline = images.get("inline", [])
         if inline:
             resolved_inline = []
             for p in inline:
-                if os.path.isabs(p):
-                    resolved_inline.append(p)
+                resolved = _resolve_media_path(p, article_dir)
+                if resolved.is_file():
+                    resolved_inline.append(str(resolved))
                 else:
-                    resolved = os.path.join(article_dir, p)
-                    if not os.path.exists(resolved):
-                        project_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-                        resolved = os.path.join(project_dir, p)
-                    resolved_inline.append(resolved)
+                    logger.warning("正文图片不存在，将跳过: %s", resolved)
             images["inline"] = resolved_inline
 
     async def _run():
         publisher = ToutiaoPublisher(
             headless=headless,
-            output_dir=os.path.join(article_dir, "scans"),
+            output_dir=str(article_dir / "scans"),
         )
         try:
             await publisher.start()

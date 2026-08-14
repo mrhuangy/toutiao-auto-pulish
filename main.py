@@ -17,12 +17,24 @@
     # 完整管线（采集+生成简报+登录+发布）
     python main.py run
 """
+import sys
+
+MIN_PYTHON = (3, 10)
+if sys.version_info < MIN_PYTHON:
+    current = ".".join(str(part) for part in sys.version_info[:3])
+    required = ".".join(str(part) for part in MIN_PYTHON)
+    print(
+        f"错误: 当前 Python 版本为 {current}，本项目需要 Python {required} 或更高版本。\n"
+        f"请使用 python3.10（推荐 python3.11）创建虚拟环境后重试。",
+        file=sys.stderr,
+    )
+    raise SystemExit(2)
+
 import argparse
 import asyncio
 import json
 import logging
 import os
-import sys
 from datetime import datetime
 from pathlib import Path
 
@@ -147,9 +159,9 @@ def cmd_report():
     return ranked[:15], brief_path
 
 
-async def cmd_login_async():
+async def cmd_login_async(headless=None):
     """登录头条"""
-    publisher = ToutiaoPublisher(headless=False)
+    publisher = ToutiaoPublisher(headless=headless)
     try:
         await publisher.start()
         await publisher.login()
@@ -157,17 +169,17 @@ async def cmd_login_async():
         await publisher.close()
 
 
-def cmd_login():
+def cmd_login(headless=None):
     """登录头条（同步包装）"""
-    asyncio.run(cmd_login_async())
+    asyncio.run(cmd_login_async(headless=headless))
 
 
-def cmd_publish(article_path: str, headless: bool = False):
+def cmd_publish(article_path: str, headless=None):
     """发布文章"""
     return publish_article_sync(article_path, headless=headless)
 
 
-async def cmd_run_async(headless: bool = False):
+async def cmd_run_async(headless=None):
     """完整管线: 采集 -> AI 写作 -> 配图 -> 发布全部精选文章"""
     logger.info("=" * 60)
     logger.info("头条自动创作管线启动")
@@ -304,7 +316,7 @@ async def cmd_run_async(headless: bool = False):
         return False
 
 
-def cmd_run(headless: bool = False):
+def cmd_run(headless=None):
     """运行完整管线"""
     return asyncio.run(cmd_run_async(headless=headless))
 
@@ -421,19 +433,29 @@ def main():
     # report
     subparsers.add_parser("report", help="生成话题简报")
 
+    def add_browser_mode(parser):
+        group = parser.add_mutually_exclusive_group()
+        group.add_argument(
+            "--headless", dest="headless", action="store_true", default=None,
+            help="无头模式；无 DISPLAY 的 Linux 会自动启用",
+        )
+        group.add_argument(
+            "--headed", dest="headless", action="store_false",
+            help="显示浏览器；Linux 服务器需要 DISPLAY 或 Xvfb",
+        )
+
     # login
-    subparsers.add_parser("login", help="登录头条账号")
+    login_parser = subparsers.add_parser("login", help="登录头条账号")
+    add_browser_mode(login_parser)
 
     # run
     run_parser = subparsers.add_parser("run", help="采集、写作、配图并发布一篇文章")
-    run_parser.add_argument("--headless", action="store_true",
-                            help="无头模式（首次运行不建议使用）")
+    add_browser_mode(run_parser)
 
     # publish
     pub_parser = subparsers.add_parser("publish", help="发布文章")
     pub_parser.add_argument("article", help="文章 JSON 文件路径")
-    pub_parser.add_argument("--headless", action="store_true",
-                           help="无头模式（不显示浏览器）")
+    add_browser_mode(pub_parser)
 
     # save-article
     save_parser = subparsers.add_parser("save-article", help="保存AI生成的文章")
@@ -453,7 +475,7 @@ def main():
     elif args.command == "report":
         cmd_report()
     elif args.command == "login":
-        cmd_login()
+        cmd_login(headless=args.headless)
     elif args.command == "run":
         success = cmd_run(headless=args.headless)
         sys.exit(0 if success else 1)

@@ -16,7 +16,7 @@
     images = gen.generate_for_article(
         title="房贷利率杀入2字头",
         content="...",
-        output_dir="E:/openclaw_file/toutiao-auto-report/images/article_fangdai"
+        output_dir="outputs/images/article_fangdai"
     )
     # images = { "cover": "path/to/cover.png", "inline": ["path1.png", "path2.png"] }
 """

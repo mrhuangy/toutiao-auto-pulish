@@ -8,9 +8,11 @@ import logging
 import os
 from dataclasses import dataclass, field, asdict
 from datetime import datetime
+from pathlib import Path
 from typing import Optional
 
 logger = logging.getLogger(__name__)
+PROJECT_DIR = Path(__file__).resolve().parent
 
 
 @dataclass
@@ -41,9 +43,9 @@ class ArticleGenerator:
 
     def __init__(self, output_dir: str = None):
         if output_dir is None:
-            output_dir = r"E:\openclaw_file\toutiao-auto-report"
-        self.output_dir = output_dir
-        os.makedirs(output_dir, exist_ok=True)
+            output_dir = PROJECT_DIR / "outputs"
+        self.output_dir = str(Path(output_dir).expanduser().resolve())
+        os.makedirs(self.output_dir, exist_ok=True)
 
     def save_article(self, article: Article) -> str:
         """保存文章到文件（按时间戳子目录分组）"""

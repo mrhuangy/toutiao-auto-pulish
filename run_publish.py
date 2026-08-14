@@ -1,20 +1,45 @@
-import glob
-import sys
-import os
+"""Publish the newest generated article from the project output directory."""
+import argparse
+import json
+from pathlib import Path
 
-os.chdir(r'C:\Users\Huangyx\WorkBuddy\2026-07-30-09-27-56\toutiao-auto-publisher')
+from publisher import publish_article_sync
 
-# Find the latest article JSON file
-files = sorted(glob.glob('outputs/*.json'), reverse=True)
-article_files = [f for f in files if os.path.basename(f).startswith('20') and 'topic' not in f.lower()]
 
-if not article_files:
-    print('No article files found!')
-    sys.exit(1)
+PROJECT_DIR = Path(__file__).resolve().parent
 
-latest = article_files[0]
-print(f'Publishing: {latest}')
 
-from main import cmd_publish
-success = cmd_publish(latest, headless=False)
-print(f'Result: {"SUCCESS" if success else "FAILED"}')
+def find_latest_article(output_dir: Path) -> Path:
+    """Return the newest JSON file that has the article data contract."""
+    candidates = []
+    for path in output_dir.rglob("*.json"):
+        try:
+            with path.open("r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict) and data.get("title") and "content" in data:
+                candidates.append(path)
+        except (OSError, json.JSONDecodeError):
+            continue
+    if not candidates:
+        raise FileNotFoundError(f"没有在 {output_dir} 中找到文章 JSON")
+    return max(candidates, key=lambda item: item.stat().st_mtime)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="发布最新生成的头条文章")
+    parser.add_argument("article", nargs="?", help="文章 JSON；默认使用 outputs 中最新文章")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--headless", dest="headless", action="store_true", default=None)
+    mode.add_argument("--headed", dest="headless", action="store_false")
+    args = parser.parse_args()
+
+    article = Path(args.article).expanduser() if args.article else find_latest_article(PROJECT_DIR / "outputs")
+    article = article.resolve()
+    print(f"Publishing: {article}")
+    success = publish_article_sync(str(article), headless=args.headless)
+    print(f"Result: {'SUCCESS' if success else 'FAILED'}")
+    return 0 if success else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
