@@ -16,9 +16,12 @@ logger = logging.getLogger(__name__)
 
 # ── 默认配置 ────────────────────────────────────────────────
 # 可通过环境变量或 .env 文件覆盖
-DEFAULT_API_BASE = os.getenv("LLM_API_BASE", "https://mo.929323.xyz/v1")
-DEFAULT_API_KEY = os.getenv("LLM_API_KEY", "")
-DEFAULT_MODEL = os.getenv("LLM_MODEL", "mimo-v2.5-pro")
+# DEFAULT_API_BASE = os.getenv("LLM_API_BASE", "https://mo.929323.xyz/v1")
+# DEFAULT_API_KEY = os.getenv("LLM_API_KEY", "")
+# DEFAULT_MODEL = os.getenv("LLM_MODEL", "mimo-v2.5-pro")
+DEFAULT_API_BASE = "https://mo.929323.xyz/v1"
+DEFAULT_API_KEY =  "sk-5d350b4f14fd35ea0f1267fa7a4158b3"
+DEFAULT_MODEL = "mimo-v2.5-pro"
 
 SYSTEM_PROMPT = """你是一位资深资讯自媒体作者，擅长撰写 800-1200 字的今日头条资讯评论文章。
 
