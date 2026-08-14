@@ -40,7 +40,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_CONFIG = {
     "backend": "stockphoto",       # 默认用免费图库, 零成本
-    "pexels_api_key": "",          # Pexels API Key (免费申请: https://www.pexels.com/api/)
+    "pexels_api_key": "V8SW9Ha5Wp1M37bdsp0ONfnKoSzeDq58LCGvfFrV6nGW7EpyY566iL9j",          # Pexels API Key (免费申请: https://www.pexels.com/api/)
     "stockphoto_fallback": True,   # 图库没结果时自动回退到 AI 生成
     "api_key": "",           # 需要设置或从环境变量读取
     "base_url": "https://api.siliconflow.cn/v1",
