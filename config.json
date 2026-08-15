@@ -36,7 +36,7 @@
     },
     "image_generator": {
         "backend": "stockphoto",
-        "pexels_api_key": "",
+        "pexels_api_key": "V8SW9Ha5Wp1M37bdsp0ONfnKoSzeDq58LCGvfFrV6nGW7EpyY566iL9j",
         "stockphoto_fallback": false,
         "api_key": "",
         "cover_count": 1,
