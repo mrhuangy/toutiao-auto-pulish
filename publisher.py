@@ -12,6 +12,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlsplit
 
 from playwright.async_api import async_playwright, Browser, BrowserContext, Page
 
@@ -63,6 +64,7 @@ class ToutiaoPublisher:
     LOGIN_URL = "https://mp.toutiao.com/auth/page/login/"
     DASHBOARD_URL = "https://mp.toutiao.com"
     PUBLISH_URL = "https://mp.toutiao.com/profile_v4/graphic/publish"
+    ARTICLES_PATH = "/profile_v4/graphic/articles"
 
     def __init__(self, headless: Optional[bool] = None,
                  session_dir: str = "data/session", output_dir: str = None):
@@ -796,8 +798,111 @@ class ToutiaoPublisher:
         except Exception as e:
             logger.error(f"插入图片异常: {e}")
 
+    async def _open_cover_upload_dialog(self) -> Optional[str]:
+        """Open the cover picker through replace or add, preferring replace."""
+        replace_buttons = self._page.locator(".article-cover-img-replace")
+        try:
+            replace_count = await replace_buttons.count()
+        except Exception:
+            replace_count = 0
+
+        for index in range(replace_count):
+            button = replace_buttons.nth(index)
+            try:
+                await button.scroll_into_view_if_needed(timeout=2000)
+                # The replace action is commonly hidden until the cover is hovered.
+                parent = button.locator("xpath=..")
+                if await parent.count():
+                    await parent.hover(timeout=2000)
+                await button.click(force=True, timeout=3000)
+                logger.info("检测到已有封面，已点击替换按钮")
+                return "replace"
+            except Exception as exc:
+                logger.debug("点击第 %s 个封面替换按钮失败: %s", index + 1, exc)
+
+        logger.info("未检测到已有封面，点击封面添加区域...")
+        try:
+            cover_selectors = [
+                '.article-cover-add',
+                '[class*="article-cover-add"]',
+                '[class*="cover-add"]',
+                '[class*="cover-add"] div',
+                'div[class*="cover"]:has-text("+")',
+            ]
+            for sel in cover_selectors:
+                try:
+                    el = await self._page.wait_for_selector(sel, timeout=2000)
+                    if el:
+                        await el.click()
+                        logger.info(f"封面区域已点击 (选择器: {sel})")
+                        return "add"
+                except:
+                    continue
+
+            # If the replace overlay or add area is difficult to click, use DOM click.
+            clicked_type = await self._page.evaluate("""
+                (() => {
+                    const replace = document.querySelector('.article-cover-img-replace');
+                    if (replace) { replace.click(); return 'replace'; }
+                    const addArea = document.querySelector('.article-cover-add');
+                    if (addArea) { addArea.click(); return 'article-cover-add'; }
+                    const alt = document.querySelector('[class*="cover-add"]');
+                    if (alt) { alt.click(); return 'cover-add'; }
+                    for (const el of document.querySelectorAll('div, span')) {
+                        const text = (el.textContent || '').trim();
+                        const rect = el.getBoundingClientRect();
+                        if ((text === '+' || text === '＋') && rect.width > 40 && rect.height > 40) {
+                            el.click(); return 'plus-sign';
+                        }
+                    }
+                    return 'none';
+                })()
+            """)
+            logger.info(f"JS 点击封面入口: {clicked_type}")
+            return None if clicked_type == "none" else clicked_type
+        except Exception as exc:
+            logger.warning("打开封面上传弹窗失败: %s", exc)
+            return None
+
+    async def _select_cover_upload_tab(self) -> bool:
+        """Select the cover drawer's exact '上传图片' tab."""
+        try:
+            tabs = self._page.get_by_text("上传图片", exact=True)
+            for index in range(await tabs.count()):
+                tab = tabs.nth(index)
+                if await tab.is_visible():
+                    await tab.click(timeout=3000)
+                    logger.info("已点击封面弹窗顶部的上传图片")
+                    return True
+        except Exception as exc:
+            logger.debug("Playwright 点击上传图片标签失败: %s", exc)
+
+        try:
+            clicked = await self._page.evaluate("""
+                (() => {
+                    const candidates = Array.from(document.querySelectorAll(
+                        '[role="tab"], button, a, div, span'
+                    ));
+                    const target = candidates.find(el => {
+                        const text = (el.textContent || '').trim();
+                        return text === '上传图片' && el.offsetParent !== null;
+                    });
+                    if (!target) return false;
+                    target.click();
+                    return true;
+                })()
+            """)
+            if clicked:
+                logger.info("已通过 JS 点击封面弹窗顶部的上传图片")
+                return True
+        except Exception as exc:
+            logger.debug("JS 点击上传图片标签失败: %s", exc)
+
+        logger.warning("封面替换弹窗中未找到上传图片标签")
+        return False
+
     async def _upload_cover(self, cover_path: str):
-        """上传封面图 - 通过弹窗交互：点击封面区 -> 本地上传 -> 选文件 -> 确定"""
+        """上传封面图 - 通过弹窗交互：替换/添加 -> 本地上传 -> 选文件 -> 确定"""
         if not os.path.exists(cover_path):
             logger.warning(f"封面图不存在: {cover_path}")
             return
@@ -809,54 +914,21 @@ class ToutiaoPublisher:
             await self._page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
             await asyncio.sleep(1)
 
-            # 步骤2: 点击封面添加区域
-            logger.info("点击封面添加区域...")
-
-            # 先尝试用 Playwright 选择器等待并点击
-            cover_selectors = [
-                '.article-cover-add',
-                '[class*="article-cover-add"]',
-                '[class*="cover-add"]',
-                '[class*="cover-add"] div',
-                'div[class*="cover"]:has-text("+")',
-            ]
-            clicked = False
-            for sel in cover_selectors:
-                try:
-                    el = await self._page.wait_for_selector(sel, timeout=2000)
-                    if el:
-                        await el.click()
-                        logger.info(f"封面区域已点击 (选择器: {sel})")
-                        clicked = True
-                        break
-                except:
-                    continue
-
-            # 如果 Playwright 选择器都失败，用 JS 兜底
-            if not clicked:
-                clicked_type = await self._page.evaluate("""
-                    (() => {
-                        const addArea = document.querySelector('.article-cover-add');
-                        if (addArea) { addArea.click(); return 'article-cover-add'; }
-                        const alt = document.querySelector('[class*="cover-add"]');
-                        if (alt) { alt.click(); return 'cover-add'; }
-                        for (const el of document.querySelectorAll('div, span')) {
-                            const text = (el.textContent || '').trim();
-                            const rect = el.getBoundingClientRect();
-                            if ((text === '+' || text === '＋') && rect.width > 40 && rect.height > 40) {
-                                el.click(); return 'plus-sign';
-                            }
-                        }
-                        return 'none';
-                    })()
-                """)
-                logger.info(f"JS 点击封面区域: {clicked_type}")
-                if clicked_type == 'none':
-                    logger.warning("未找到封面添加区域")
-                    return
-                clicked = True
+            # 步骤2: 已有封面时点击替换，否则点击添加区域
+            entry_type = await self._open_cover_upload_dialog()
+            if not entry_type:
+                logger.warning("未找到封面替换或添加入口")
+                return
+            logger.info("已通过 %s 入口打开封面选择页", entry_type)
 
             await asyncio.sleep(1.5)
+
+            # 替换现有封面时，抽屉默认停在“正文图片”，需先进入“上传图片”。
+            if entry_type == "replace":
+                if not await self._select_cover_upload_tab():
+                    logger.warning("无法切换到上传图片页面，终止封面替换")
+                    return
+                await asyncio.sleep(0.8)
 
             # 步骤3: 等待弹窗出现，点击"本地上传"按钮并处理文件选择器
             logger.info("点击本地上传按钮...")
@@ -1032,24 +1104,29 @@ class ToutiaoPublisher:
         except:
             return ""
 
-    async def _check_publish_success(self) -> bool:
-        """检查发布是否成功"""
-        success_indicators = [
-            'text=发布成功',
-            'text=已发布',
-            '[class*="success"]',
-            'text=审核中',
-            'text=待审核',
-        ]
-        for indicator in success_indicators:
+    async def _check_publish_success(self, timeout: float = 15.0) -> bool:
+        """Wait for a success toast or navigation to the article list."""
+        deadline = time.monotonic() + timeout
+        success_texts = ("提交成功", "发布成功")
+
+        while True:
             try:
-                elem = await self._page.wait_for_selector(indicator, timeout=3000)
-                if elem:
-                    logger.info(f"检测到发布成功标识: {indicator}")
+                current_path = urlsplit(self._page.url).path.rstrip("/")
+                if current_path == self.ARTICLES_PATH:
+                    logger.info("发布成功，页面已跳转到文章列表: %s", self._page.url)
                     return True
-            except:
-                continue
-        return False
+
+                for text in success_texts:
+                    indicator = self._page.get_by_text(text, exact=True).first
+                    if await indicator.is_visible():
+                        logger.info("检测到发布成功提示: %s", text)
+                        return True
+            except Exception as exc:
+                logger.debug("检查发布成功状态异常: %s", exc)
+
+            if time.monotonic() >= deadline:
+                return False
+            await asyncio.sleep(0.5)
 
     async def _confirm_publish_result(self) -> bool:
         """Confirm that the final click produced a success state or navigation."""
@@ -1061,13 +1138,10 @@ class ToutiaoPublisher:
             logger.error("发布被阻止: %s", error_message)
             return False
 
-        current_url = self._page.url.lower()
-        if "login" not in current_url and "auth" not in current_url \
-                and "/graphic/publish" not in current_url:
-            logger.info("发布后页面已跳转: %s", self._page.url)
-            return True
-
-        logger.error("点击发布后未检测到成功状态")
+        logger.error(
+            "点击发布后既未检测到成功提示，也未跳转到文章列表，当前 URL: %s",
+            self._page.url,
+        )
         return False
 
     async def _click_preview_and_publish(self) -> bool:
@@ -1228,7 +1302,7 @@ class ToutiaoPublisher:
             """)
             if clicked:
                 logger.info(f"JS已点击按钮: {clicked}")
-                await asyncio.sleep(3)
+                await asyncio.sleep(0.2)
                 return await self._confirm_publish_result()
             else:
                 # 兜底：尝试 Playwright 选择器
@@ -1249,7 +1323,7 @@ class ToutiaoPublisher:
                                 if normalized in ('确认发布', '发布文章', '确定发布'):
                                     await btn.click()
                                     logger.info(f"Playwright 已点击: {text.strip()}")
-                                    await asyncio.sleep(3)
+                                    await asyncio.sleep(0.2)
                                     return await self._confirm_publish_result()
                     except:
                         continue
