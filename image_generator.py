@@ -5,6 +5,7 @@
 
 支持后端:
 - stockphoto: 免费图库搜索 (Pexels, 默认, 零成本)
+- pixabay: Pixabay 免费图库搜索
 - siliconflow: 硅基流动 (速度快, 质量好)
 - zhipu: 智谱 AI (GLM)
 - openai_compatible: 任何 OpenAI 兼容的图片 API
@@ -41,6 +42,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_CONFIG = {
     "backend": "stockphoto",       # 默认用免费图库, 零成本
     "pexels_api_key": "",          # Pexels API Key (免费申请: https://www.pexels.com/api/)
+    "pixabay_api_key": "",         # Pixabay API Key (https://pixabay.com/api/docs/)
     "stockphoto_fallback": True,   # 图库没结果时自动回退到 AI 生成
     "api_key": "",           # 需要设置或从环境变量读取
     "base_url": "https://api.siliconflow.cn/v1",
@@ -78,6 +80,7 @@ class ImageGenerator:
 
         self.backend = cfg["backend"]
         self.pexels_api_key = cfg.get("pexels_api_key", "")
+        self.pixabay_api_key = cfg.get("pixabay_api_key", "")
         self.stockphoto_fallback = cfg.get("stockphoto_fallback", True)
         self._used_stockphoto_ids = set()
         self.api_key = cfg["api_key"] or os.environ.get("SILICONFLOW_API_KEY", "")
@@ -90,7 +93,9 @@ class ImageGenerator:
         self.timeout = cfg["timeout"]
         self.retry = cfg["retry"]
 
-        if not self.api_key and (self.backend != "stockphoto" or self.stockphoto_fallback):
+        ai_backends = {"siliconflow", "zhipu", "openai_compatible"}
+        needs_ai_key = self.backend in ai_backends or self.stockphoto_fallback
+        if not self.api_key and needs_ai_key:
             logger.warning("未设置 API Key! 请设置 config['api_key'] 或环境变量 SILICONFLOW_API_KEY")
 
     # ── 提示词生成 ──────────────────────────────────────────────────────────
@@ -216,6 +221,12 @@ class ImageGenerator:
             result = self._call_stockphoto(prompt)
             if result is None and self.stockphoto_fallback and self.api_key:
                 logger.info("图库未找到, 回退到 AI 生成...")
+                return self._call_siliconflow(prompt)
+            return result
+        elif self.backend == "pixabay":
+            result = self._call_pixabay(prompt)
+            if result is None and self.stockphoto_fallback and self.api_key:
+                logger.info("Pixabay 未找到图片, 回退到 AI 生成...")
                 return self._call_siliconflow(prompt)
             return result
         elif self.backend == "siliconflow":
@@ -364,15 +375,9 @@ class ImageGenerator:
 
         return None
 
-    def _call_stockphoto(self, prompt: str) -> Optional[bytes]:
-        """搜索 Pexels 免费图库并下载图片"""
-        api_key = self.pexels_api_key or os.environ.get("PEXELS_API_KEY", "")
-        if not api_key:
-            logger.warning("未设置 Pexels API Key, 跳过图库搜索")
-            return None
-
-        # 从英文提示词中提取搜索关键词 (取前3个有意义的词)
-        # 去掉常见停用词和描述性词汇
+    @staticmethod
+    def _stock_search_query(prompt: str) -> str:
+        """Extract a compact English query for stock-photo providers."""
         stop_words = {
             "a", "an", "the", "of", "in", "on", "at", "to", "for", "with",
             "and", "or", "is", "are", "was", "were", "be", "been", "being",
@@ -385,7 +390,16 @@ class ImageGenerator:
         }
         words = re.findall(r'[a-zA-Z]+', prompt.lower())
         keywords = [w for w in words if w not in stop_words and len(w) > 2]
-        search_query = " ".join(keywords[:5]) if keywords else "news"
+        return " ".join(keywords[:5]) if keywords else "news"
+
+    def _call_stockphoto(self, prompt: str) -> Optional[bytes]:
+        """搜索 Pexels 免费图库并下载图片"""
+        api_key = self.pexels_api_key or os.environ.get("PEXELS_API_KEY", "")
+        if not api_key:
+            logger.warning("未设置 Pexels API Key, 跳过图库搜索")
+            return None
+
+        search_query = self._stock_search_query(prompt)
 
         logger.info(f"[Pexels] 搜索: {search_query}")
 
@@ -429,6 +443,88 @@ class ImageGenerator:
                 logger.warning(f"[Pexels] 超时 (尝试 {attempt+1})")
             except Exception as e:
                 logger.error(f"[Pexels] 异常: {e}")
+
+            if attempt < self.retry:
+                time.sleep(2)
+
+        return None
+
+    def _call_pixabay(self, prompt: str) -> Optional[bytes]:
+        """Search Pixabay for a landscape photo and download it locally."""
+        api_key = self.pixabay_api_key or os.environ.get("PIXABAY_API_KEY", "")
+        if not api_key:
+            logger.warning("未设置 Pixabay API Key, 跳过图库搜索")
+            return None
+
+        search_query = self._stock_search_query(prompt)
+        logger.info(f"[Pixabay] 搜索: {search_query}")
+
+        headers = {
+            "Accept": "application/json",
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/151.0.0.0 Safari/537.36"
+            ),
+        }
+        params = {
+            "key": api_key,
+            "q": search_query[:100],
+            "image_type": "photo",
+            "orientation": "horizontal",
+            "safesearch": "true",
+            "order": "popular",
+            "per_page": 10,
+        }
+
+        for attempt in range(self.retry + 1):
+            try:
+                response = requests.get(
+                    "https://pixabay.com/api/",
+                    headers=headers,
+                    params=params,
+                    timeout=15,
+                )
+                if response.status_code == 200:
+                    hits = response.json().get("hits", [])
+                    if not hits:
+                        logger.info("[Pixabay] 无匹配结果")
+                        return None
+
+                    image = next(
+                        (item for item in hits
+                         if item.get("id") not in self._used_stockphoto_ids),
+                        hits[0],
+                    )
+                    if image.get("id") is not None:
+                        self._used_stockphoto_ids.add(image["id"])
+                    image_url = image.get("largeImageURL") or image.get("webformatURL", "")
+                    if not image_url:
+                        logger.warning("[Pixabay] 返回结果缺少图片地址")
+                        return None
+
+                    image_response = requests.get(
+                        image_url,
+                        headers={**headers, "Referer": "https://pixabay.com/"},
+                        timeout=30,
+                    )
+                    if image_response.status_code == 200:
+                        logger.info(
+                            "[Pixabay] 下载成功: %s (%s bytes)",
+                            image.get("tags", "untitled"),
+                            len(image_response.content),
+                        )
+                        return image_response.content
+                    logger.warning("[Pixabay] 图片下载失败: HTTP %s", image_response.status_code)
+                elif response.status_code == 429:
+                    logger.warning("[Pixabay] 限流, 等待 2 秒重试...")
+                else:
+                    logger.error("[Pixabay] 错误 %s: %s", response.status_code, response.text[:200])
+                    return None
+            except requests.Timeout:
+                logger.warning(f"[Pixabay] 超时 (尝试 {attempt+1})")
+            except (requests.RequestException, ValueError) as exc:
+                logger.error(f"[Pixabay] 异常: {exc}")
 
             if attempt < self.retry:
                 time.sleep(2)
@@ -607,7 +703,10 @@ def main():
     parser.add_argument("--output-dir", default=None, help="图片输出目录")
     parser.add_argument("--config", default=None, help="配置文件路径")
     parser.add_argument("--api-key", default=None, help="API Key (覆盖配置)")
-    parser.add_argument("--backend", default=None, help="后端: siliconflow/zhipu/openai_compatible")
+    parser.add_argument(
+        "--backend", default=None,
+        help="后端: stockphoto/pixabay/siliconflow/zhipu/openai_compatible",
+    )
 
     args = parser.parse_args()
 

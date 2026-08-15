@@ -35,11 +35,13 @@
         "keep_history": 100
     },
     "image_generator": {
-        "backend": "stockphoto",
+        "backend": "pixabay",
         "pexels_api_key": "V8SW9Ha5Wp1M37bdsp0ONfnKoSzeDq58LCGvfFrV6nGW7EpyY566iL9j",
+        "pixabay_api_key": "57154489-342078918be41d429fb9da678",
         "stockphoto_fallback": false,
         "api_key": "",
         "cover_count": 1,
         "inline_count": 2
     }
+
 }
