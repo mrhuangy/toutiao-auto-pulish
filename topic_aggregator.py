@@ -11,7 +11,7 @@ from datetime import datetime
 from difflib import SequenceMatcher
 from typing import Optional
 
-from collectors import WeiboCollector, BaiduCollector, ZhihuCollector, DouyinCollector
+from collectors import DouyinCollector, ToutiaoCollector
 from collectors.base import Topic
 
 logger = logging.getLogger(__name__)
@@ -161,9 +161,7 @@ class TopicAggregator:
 
     def __init__(self):
         self.collectors = [
-            WeiboCollector(),
-            BaiduCollector(),
-            ZhihuCollector(),
+            ToutiaoCollector(),
             DouyinCollector(),
         ]
 
@@ -206,7 +204,9 @@ class TopicAggregator:
             merged.append(merged_topic)
 
         # 按热度降序排列
-        merged.sort(key=lambda t: t.hot_value, reverse=True)
+        # Growth is the primary signal when a platform exposes it; total heat
+        # remains the fallback for ordinary hot-board entries.
+        merged.sort(key=self._topic_sort_key, reverse=True)
 
         # 重新编号
         for idx, topic in enumerate(merged):
@@ -214,6 +214,11 @@ class TopicAggregator:
 
         logger.info(f"去重后剩余 {len(merged)} 条话题")
         return merged
+
+    @staticmethod
+    def _topic_sort_key(topic: Topic):
+        growth = topic.growth_value if topic.growth_value > 0 else 0
+        return (1 if topic.is_trending else 0, growth, topic.hot_value, -topic.rank)
 
     def get_top_topics(self, limit: int = 20) -> list[Topic]:
         """获取 TOP N 热门话题"""
@@ -226,111 +231,53 @@ class TopicAggregator:
         return self.select_best_topics(topics, count=1)[0] if topics else None
 
     def select_best_topics(self, topics: list[Topic], count: int = 2) -> list[Topic]:
-        """���维评分筛选最佳创作话题
+        """Select two hottest and two fastest-growing topics.
 
-        策略:
-        1. 热门话题 (2个) — 综合评分最高的，当前热度最大
-        2. 新兴话题 (2个) — 偏新、有讨论深度和发展空间的话题
-
-        同时过滤掉历史上已用过的相似话题，确保每次选题不重复。
+        A run is excluded from the next two runs. ``count`` is retained for
+        compatibility; the normal pipeline passes 4 and gets 2+2 results.
         """
         if not topics:
             return []
 
-        # ── 1. 加载历史，过滤已用话题 ──
-        history = self._load_topic_history()
-        logger.info(f"历史话题记录: {len(history)} 条")
+        recent_runs = self._load_recent_topic_runs(limit=2)
+        recent_titles = [title for run in recent_runs for title in run]
+        available = [
+            topic for topic in topics
+            if not any(self._is_similar(topic.title, old) for old in recent_titles)
+        ]
+        logger.info("最近两次执行排除 %s 条话题，剩余 %s 条", len(topics) - len(available), len(available))
 
-        available = []
-        excluded = 0
-        for topic in topics:
-            is_historical = False
-            for hist_title in history:
-                if self._is_similar(topic.title, hist_title):
-                    is_historical = True
-                    excluded += 1
+        def heat_key(topic: Topic):
+            return (topic.hot_value, -topic.rank)
+
+        def growth_key(topic: Topic):
+            # A smaller growth rank means a better rise position.
+            return (topic.growth_value, 1 if topic.is_trending else 0,
+                    -topic.growth_rank if topic.growth_rank else 0,
+                    topic.hot_value)
+
+        selected = []
+
+        def add_best(candidates, label, limit):
+            for topic in sorted(candidates, key=label, reverse=True):
+                if any(self._is_similar(topic.title, chosen.title) for chosen in selected):
+                    continue
+                selected.append(topic)
+                if len([t for t in selected if t in candidates]) >= limit:
                     break
-            if not is_historical:
-                available.append(topic)
 
-        if excluded:
-            logger.info(f"过滤掉 {excluded} 条历史相似话题，剩余 {len(available)} 条")
+        heat_candidates = list(available)
+        add_best(heat_candidates, heat_key, min(2, count))
+        growth_candidates = [topic for topic in available if topic not in selected]
+        add_best(growth_candidates, growth_key, min(2, max(0, count - 2)))
 
-        # 如果新话题不够，回退到全量
-        if len(available) < count:
-            logger.info(f"新话题不足 {count} 条，回退到全量话题池")
-            available = topics
+        # Compatibility for callers asking for fewer than four items.
+        if count < 4:
+            selected = selected[:count]
 
-        # ── 2. 计算多维评分 ──
-        scored = []
-        for topic in available:
-            score_platform = self._score_platform_coverage(topic)
-            score_hot = self._score_hot_value(topic, available)
-            score_writable = self._score_writability(topic)
-            score_depth = self._score_discussion_depth(topic)
-
-            scored.append({
-                "topic": topic,
-                "total": round(score_platform + score_hot + score_writable + score_depth, 1),
-                "platform": round(score_platform, 1),
-                "hot": round(score_hot, 1),
-                "writable": round(score_writable, 1),
-                "depth": round(score_depth, 1),
-            })
-
-        scored.sort(key=lambda x: x["total"], reverse=True)
-
-        # ── 3. 选「热门话题」— 综合分最高 ──
-        hot_item = scored[0]
-        hot_topic = hot_item["topic"]
-        selected = [hot_topic]
-
-        if count < 2:
-            self._save_to_history([t.title for t in selected])
-            self._log_selection(scored, selected)
-            return selected
-
-        # ── 4. 选第2个热门话题 — 综合分次高，与第1热门不重复 ──
-        second_hot_candidates = []
-        for item in scored[1:]:
-            if not self._is_similar(item["topic"].title, hot_topic.title):
-                second_hot_candidates.append(item)
-
-        if second_hot_candidates:
-            second_hot_topic = second_hot_candidates[0]["topic"]
-            selected.append(second_hot_topic)
-        elif len(scored) > 1:
-            second_hot_topic = scored[1]["topic"]
-            selected.append(second_hot_topic)
-
-        # ── 5. 选「新兴话题」— 深度+可写性高，与热门不重复 ──
-        selected_titles = [t.title for t in selected]
-        emerging_candidates = []
-        for item in scored:
-            if not any(self._is_similar(item["topic"].title, t) for t in selected_titles):
-                emerging_candidates.append(item)
-
-        if not emerging_candidates:
-            logger.info("无合适新兴候选，从剩余话题中选")
-            for item in scored:
-                if item["topic"] not in selected:
-                    emerging_candidates.append(item)
-
-        # 新兴评分: 深度+可写性越高越好，热度越低越好
-        def _emerging_rank(item):
-            return (item["depth"] + item["writable"]) * 0.5 - item["hot"] * 0.3
-
-        emerging_candidates.sort(key=_emerging_rank, reverse=True)
-        # 取前2个新兴话题
-        for i2 in range(min(2, len(emerging_candidates))):
-            selected.append(emerging_candidates[i2]["topic"])
-
-        # ── 6. 保存到历史 ──
         self._save_to_history([t.title for t in selected])
-
-        # 输出筛选结果
-        self._log_selection(scored, selected)
-
+        logger.info("热度最高: %s", " | ".join(t.title for t in selected[:2]) or "无")
+        logger.info("增长最好: %s", " | ".join(t.title for t in selected[2:4]) or "无")
         return selected
 
     def _log_selection(self, scored: list[dict], selected: list[Topic]):
@@ -398,6 +345,23 @@ class TopicAggregator:
             logger.warning(f"读取话题历史记录失败: {e}")
         return []
 
+    def _load_recent_topic_runs(self, limit: int = 2) -> list[list[str]]:
+        """Load recent execution groups; migrate old flat history gracefully."""
+        try:
+            if not os.path.exists(self.HISTORY_FILE):
+                return []
+            with open(self.HISTORY_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            runs = data.get("runs", [])
+            if isinstance(runs, list) and runs:
+                return [run.get("titles", []) for run in runs[-limit:] if isinstance(run, dict)]
+            # Old history predates run grouping; treating it as one old run is
+            # conservative and prevents immediate repeats after migration.
+            titles = data.get("titles", [])
+            return [titles] if titles else []
+        except (OSError, json.JSONDecodeError):
+            return []
+
     def _save_to_history(self, new_titles: list[str]):
         """保存新选出的话题标题到历史记录（去重，限制条数）"""
         existing = self._load_topic_history()
@@ -409,11 +373,20 @@ class TopicAggregator:
         if len(existing) > self.MAX_HISTORY:
             existing = existing[-self.MAX_HISTORY:]
         os.makedirs(os.path.dirname(self.HISTORY_FILE), exist_ok=True)
+        try:
+            with open(self.HISTORY_FILE, "r", encoding="utf-8") as f:
+                old_data = json.load(f)
+            runs = old_data.get("runs", []) if isinstance(old_data, dict) else []
+        except (OSError, json.JSONDecodeError):
+            runs = []
+        runs.append({"created_at": datetime.now().isoformat(), "titles": list(new_titles)})
+        runs = runs[-20:]
         with open(self.HISTORY_FILE, "w", encoding="utf-8") as f:
             json.dump({
                 "updated": datetime.now().isoformat(),
                 "count": len(existing),
                 "titles": existing,
+                "runs": runs,
             }, f, ensure_ascii=False, indent=2)
         logger.info(f"话题历史已更新: +{len(new_titles)} 条, 共 {len(existing)} 条")
 
@@ -440,6 +413,8 @@ class TopicAggregator:
         基于热度值的百分位排名，有实际热度值（如抖音）的加权
         """
         hot = topic.hot_value
+        if topic.growth_value > 0:
+            return min(25, max(0, math.log10(max(topic.growth_value, 1)) * 3 + 5))
 
         # 如果有实际热度值，使用对数归一化
         if hot > 0:
@@ -510,6 +485,9 @@ class TopicAggregator:
             source="+".join(sources),
             rank=best_rank,
             description=combined_desc,
+            growth_value=max(t.growth_value for t in same),
+            growth_rank=min((t.growth_rank for t in same if t.growth_rank), default=0),
+            is_trending=any(t.is_trending for t in same),
             collected_at=base.collected_at
         )
 

@@ -86,6 +86,7 @@ class DouyinCollector(BaseCollector):
 
                 hot_value_raw = item.get("hot_value", 0)
                 hot_value = int(hot_value_raw) if hot_value_raw else 0
+                growth_value = self._get_growth_value(item)
 
                 # 话题标签 (sentence_tag 可能是 int 或 dict)
                 tag_id = item.get("sentence_tag", 0)
@@ -122,6 +123,8 @@ class DouyinCollector(BaseCollector):
                     url=url,
                     rank=item.get("position", 0) or 0,
                     description=description,
+                    growth_value=growth_value,
+                    is_trending=bool(growth_value or label == 2),
                 )
                 topics.append(topic)
 
@@ -136,6 +139,7 @@ class DouyinCollector(BaseCollector):
 
                 hot_value_raw = item.get("hot_value", 0)
                 hot_value = int(hot_value_raw) if hot_value_raw else 0
+                growth_value = self._get_growth_value(item)
 
                 # 上升热点标签
                 tag_id = item.get("sentence_tag", 0)
@@ -152,6 +156,8 @@ class DouyinCollector(BaseCollector):
                     url=f"https://www.douyin.com/search/{title}",
                     rank=len(topics) + 1,
                     description=description,
+                    growth_value=growth_value,
+                    is_trending=True,
                 )
                 topics.append(topic)
 
@@ -172,8 +178,20 @@ class DouyinCollector(BaseCollector):
             return 0
         try:
             hot_value_str = str(hot_value_str).replace(",", "")
-            if hot_value_str.endswith("���"):
+            if hot_value_str.endswith("万"):
                 return int(float(hot_value_str.replace("万", "")) * 10000)
             return int(hot_value_str)
         except (ValueError, TypeError):
             return 0
+
+    @staticmethod
+    def _get_growth_value(item: dict) -> float:
+        for key in ("growth_value", "increase", "incr", "hot_value_change", "trend_value", "rise_value"):
+            value = item.get(key)
+            if value in (None, ""):
+                continue
+            try:
+                return float(str(value).replace(",", ""))
+            except (ValueError, TypeError):
+                continue
+        return 0.0

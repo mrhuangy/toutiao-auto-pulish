@@ -139,14 +139,15 @@ def cmd_report():
 
     # 输出推荐话题
     print(f"\n{'='*50}")
-    print(f"智能筛选 — 1热门 + 1新兴")
+    print(f"智能筛选 — 2热度最高 + 2增长最好")
     print(f"{'='*50}")
     for i, t in enumerate(best, 1):
-        label = "🔥热门" if i == 1 else "🌱新兴"
+        label = "热度最高" if i <= 2 else "增长最好"
         platforms = len(t.source.split("+"))
         hot_str = f"{t.hot_value/10000:.0f}万" if t.hot_value else "-"
         print(f"  {label}: [{t.source}] {t.title}")
-        print(f"         热度:{hot_str} | 覆盖{platforms}个平台")
+        growth = f"增长:{t.growth_value:g}" if t.growth_value else ("上升榜" if t.is_trending else "增长:-")
+        print(f"         热度:{hot_str} | {growth} | 覆盖{platforms}个平台")
 
     # 保存推荐话题
     best_path = os.path.join(RUN_DIR, "recommended_topics.json")

@@ -20,6 +20,9 @@ class Topic:
     source: str = ""
     rank: int = 0
     description: str = ""
+    growth_value: float = 0.0
+    growth_rank: int = 0
+    is_trending: bool = False
     collected_at: str = field(default_factory=lambda: datetime.now().isoformat())
 
     def to_dict(self) -> dict:
@@ -39,7 +42,8 @@ class BaseCollector(ABC):
 
     def _make_topic(self, title: str, hot_value: int = 0,
                     url: str = "", rank: int = 0,
-                    description: str = "") -> Topic:
+                    description: str = "", growth_value: float = 0.0,
+                    growth_rank: int = 0, is_trending: bool = False) -> Topic:
         """创建 Topic 实例的便捷方法"""
         return Topic(
             title=title.strip(),
@@ -47,7 +51,10 @@ class BaseCollector(ABC):
             url=url.strip(),
             source=self.source_name,
             rank=rank,
-            description=description.strip()
+            description=description.strip(),
+            growth_value=growth_value,
+            growth_rank=growth_rank,
+            is_trending=is_trending,
         )
 
     def save_topics(self, topics: list[Topic], filepath: str):
